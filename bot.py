@@ -13,7 +13,9 @@ import qrcode
 import os
 import json
 
-TOKEN = "8615478202:AAFtTHYowZm3MJ2QyK5XYlqyf2z141lGRmg"
+import os
+
+TOKEN = os.getenv("BOT_TOKEN")
 
 LOGIN = "student"
 PASSWORD = "123456"
