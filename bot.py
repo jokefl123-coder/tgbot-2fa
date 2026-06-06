@@ -1,257 +1,291 @@
-from telegram import Update
+import io
+import pyotp
+import qrcode
+
+from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import (
     Application,
     CommandHandler,
     MessageHandler,
-    ContextTypes,
     ConversationHandler,
+    ContextTypes,
     filters
 )
 
-import pyotp
-import qrcode
 import os
-import json
+TOKEN = os.getenv("TOKEN")
 
-import os
+# =====================
+# STATES
+# =====================
 
-TOKEN = os.getenv("BOT_TOKEN")
+REG_LOGIN, REG_PASSWORD, REG_2FA = range(3)
+LOG_LOGIN, LOG_PASSWORD, LOG_2FA = range(3)
 
-LOGIN = "student"
-PASSWORD = "123456"
+# =====================
+# STORAGE
+# =====================
 
-SECRET_FILE = "secret.txt"
-USERS_FILE = "users.json"
-
-ENTER_LOGIN = 1
-ENTER_PASSWORD = 2
-ENTER_2FA = 3
-
-
-def get_secret():
-
-    if not os.path.exists(SECRET_FILE):
-
-        secret = pyotp.random_base32()
-
-        with open(SECRET_FILE, "w") as f:
-            f.write(secret)
-
-        return secret
-
-    with open(SECRET_FILE, "r") as f:
-        return f.read().strip()
+users = {}       # user_id -> {login, password, secret}
+sessions = {}    # user_id -> bool
+temp = {}        # временные данные FSM
 
 
-def load_users():
+# =====================
+# MENU
+# =====================
 
-    if not os.path.exists(USERS_FILE):
-        return []
+def menu():
+    return ReplyKeyboardMarkup(
+        [
+            ["📝 Регистрация", "🔐 Войти"],
+            ["📚 Оценки", "🏠 Профиль"],
+            ["🚪 Выход"]
+        ],
+        resize_keyboard=True
+    )
 
-    with open(USERS_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+
+# =====================
+# QR
+# =====================
+
+def make_qr(secret, login):
+    uri = pyotp.TOTP(secret).provisioning_uri(
+        name=login,
+        issuer_name="FSM Bot"
+    )
+
+    qr = qrcode.QRCode(box_size=10, border=2)
+    qr.add_data(uri)
+    qr.make(fit=True)
+
+    img = qr.make_image(fill_color="black", back_color="white")
+
+    bio = io.BytesIO()
+    img.save(bio, format="PNG")
+    bio.seek(0)
+
+    return bio
 
 
-def save_users(users):
-
-    with open(USERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(users, f, indent=4)
-
+# =====================
+# START
+# =====================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     await update.message.reply_text(
-        "Система двухфакторной аутентификации\n\n"
-        "/setup - получить QR-код\n"
-        "/login - вход\n"
-        "/grades - оценки\n"
-        "/logout - выход"
+        "👋 FSM бот запущен",
+        reply_markup=menu()
     )
 
 
-async def setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    secret = get_secret()
-
-    totp = pyotp.TOTP(secret)
-
-    uri = totp.provisioning_uri(
-        name="student",
-        issuer_name="Diploma2FA"
-    )
-
-    img = qrcode.make(uri)
-
-    img.save("qrcode.png")
-
-    await update.message.reply_photo(
-        photo=open("qrcode.png", "rb"),
-        caption="Отсканируйте QR-код через Google Authenticator"
-    )
-
-
-async def login(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    await update.message.reply_text(
-        "Введите логин:"
-    )
-
-    return ENTER_LOGIN
-
-
-async def enter_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    context.user_data["login"] = update.message.text
-
-    await update.message.reply_text(
-        "Введите пароль:"
-    )
-
-    return ENTER_PASSWORD
-
-
-async def enter_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    login = context.user_data["login"]
-    password = update.message.text
-
-    if login != LOGIN or password != PASSWORD:
-
-        await update.message.reply_text(
-            "❌ Неверный логин или пароль"
-        )
-
-        return ConversationHandler.END
-
-    await update.message.reply_text(
-        "Логин и пароль подтверждены.\n"
-        "Введите код из Google Authenticator:"
-    )
-
-    return ENTER_2FA
-
-
-async def enter_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    code = update.message.text
-
-    secret = get_secret()
-
-    totp = pyotp.TOTP(secret)
-
-    if totp.verify(code):
-
-        users = load_users()
-
-        user_id = update.effective_user.id
-
-        if user_id not in users:
-            users.append(user_id)
-
-        save_users(users)
-
-        await update.message.reply_text(
-            "✅ Авторизация успешна"
-        )
-
-    else:
-
-        await update.message.reply_text(
-            "❌ Неверный код"
-        )
-
-    return ConversationHandler.END
-
+# =====================
+# GRADES (НЕ FSM)
+# =====================
 
 async def grades(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    users = load_users()
+    uid = str(update.effective_user.id)
 
-    user_id = update.effective_user.id
-
-    if user_id not in users:
-
-        await update.message.reply_text(
-            "❌ Сначала выполните вход через /login"
-        )
-
+    if not sessions.get(uid):
+        await update.message.reply_text("❌ Войдите в систему")
         return
 
     await update.message.reply_text(
-        "📚 Электронный журнал\n\n"
+        "📚 Оценки:\n"
         "Математика: 5\n"
-        "Базы данных: 5\n"
-        "Компьютерные сети: 4\n"
+        "БД: 5\n"
+        "Сети: 4\n"
         "Программирование: 5"
     )
 
 
-async def logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# =====================
+# REGISTER FSM
+# =====================
 
-    users = load_users()
-
-    user_id = update.effective_user.id
-
-    if user_id in users:
-        users.remove(user_id)
-
-    save_users(users)
-
-    await update.message.reply_text(
-        "Вы вышли из системы"
-    )
+async def reg_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Введите логин:")
+    return REG_LOGIN
 
 
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def reg_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    temp["login"] = update.message.text
+    await update.message.reply_text("Введите пароль:")
+    return REG_PASSWORD
 
-    await update.message.reply_text(
-        "Операция отменена"
-    )
 
+async def reg_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    uid = str(update.effective_user.id)
+
+    secret = pyotp.random_base32()
+
+    temp[uid] = {
+        "login": temp["login"],
+        "password": update.message.text,
+        "secret": secret
+    }
+
+    qr = make_qr(secret, temp["login"])
+
+    await update.message.reply_text("📱 QR код:")
+    await update.message.reply_photo(photo=qr)
+
+    await update.message.reply_text("🔐 Введите 2FA код:")
+    return REG_2FA
+
+
+async def reg_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    uid = str(update.effective_user.id)
+    code = update.message.text.strip()
+
+    data = temp.get(uid)
+
+    if not data:
+        await update.message.reply_text("❌ ошибка")
+        return ConversationHandler.END
+
+    if not pyotp.TOTP(data["secret"]).verify(code):
+        await update.message.reply_text("❌ неверный код")
+        return REG_2FA
+
+    users[uid] = data
+
+    await update.message.reply_text("✅ регистрация завершена", reply_markup=menu())
     return ConversationHandler.END
 
+
+# =====================
+# LOGIN FSM
+# =====================
+
+async def log_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Введите логин:")
+    return LOG_LOGIN
+
+
+async def log_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    temp["login"] = update.message.text
+    await update.message.reply_text("Введите пароль:")
+    return LOG_PASSWORD
+
+
+async def log_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    uid = str(update.effective_user.id)
+
+    for u, data in users.items():
+        if data["login"] == temp["login"] and data["password"] == update.message.text:
+
+            temp[uid] = {
+                "uid": u,
+                "secret": data["secret"],
+                "login": data["login"]
+            }
+
+            qr = make_qr(data["secret"], data["login"])
+
+            await update.message.reply_text("📱 QR входа:")
+            await update.message.reply_photo(photo=qr)
+
+            await update.message.reply_text("🔐 2FA код:")
+            return LOG_2FA
+
+    await update.message.reply_text("❌ неверные данные", reply_markup=menu())
+    return ConversationHandler.END
+
+
+async def log_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    uid = str(update.effective_user.id)
+    data = temp.get(uid)
+
+    if not data:
+        await update.message.reply_text("❌ ошибка")
+        return ConversationHandler.END
+
+    if pyotp.TOTP(data["secret"]).verify(update.message.text.strip()):
+        sessions[uid] = True
+
+        await update.message.reply_text("✅ вход выполнен", reply_markup=menu())
+        return ConversationHandler.END
+
+    await update.message.reply_text("❌ неверный код")
+    return LOG_2FA
+
+
+# =====================
+# MENU BUTTONS (ОБЫЧНЫЙ TEXT HANDLER)
+# =====================
+
+async def menu_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    text = update.message.text
+    uid = str(update.effective_user.id)
+
+    if text == "🏠 Профиль":
+        if not sessions.get(uid):
+            await update.message.reply_text("❌ войдите")
+            return
+
+        user = users.get(uid)
+
+        await update.message.reply_text(
+            f"👤 Профиль\n"
+            f"Логин: {user['login']}"
+        )
+
+    elif text == "🚪 Выход":
+        sessions.pop(uid, None)
+        await update.message.reply_text("🚪 вышли")
+
+    elif text == "📝 Регистрация":
+        await reg_start(update, context)
+
+    elif text == "🔐 Войти":
+        await log_start(update, context)
+
+    elif text == "📚 Оценки":
+        await grades(update, context)
+
+
+# =====================
+# MAIN
+# =====================
 
 def main():
 
     app = Application.builder().token(TOKEN).build()
 
-    login_handler = ConversationHandler(
-        entry_points=[
-            CommandHandler("login", login)
-        ],
+    register_fsm = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^📝 Регистрация$"), reg_start)],
         states={
-            ENTER_LOGIN: [
-                MessageHandler(
-                    filters.TEXT & ~filters.COMMAND,
-                    enter_login
-                )
-            ],
-            ENTER_PASSWORD: [
-                MessageHandler(
-                    filters.TEXT & ~filters.COMMAND,
-                    enter_password
-                )
-            ],
-            ENTER_2FA: [
-                MessageHandler(
-                    filters.TEXT & ~filters.COMMAND,
-                    enter_2fa
-                )
-            ]
+            REG_LOGIN: [MessageHandler(filters.TEXT & ~filters.COMMAND, reg_login)],
+            REG_PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, reg_password)],
+            REG_2FA: [MessageHandler(filters.TEXT & ~filters.COMMAND, reg_2fa)],
         },
-        fallbacks=[
-            CommandHandler("cancel", cancel)
-        ]
+        fallbacks=[]
+    )
+
+    login_fsm = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^🔐 Войти$"), log_start)],
+        states={
+            LOG_LOGIN: [MessageHandler(filters.TEXT & ~filters.COMMAND, log_login)],
+            LOG_PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, log_password)],
+            LOG_2FA: [MessageHandler(filters.TEXT & ~filters.COMMAND, log_2fa)],
+        },
+        fallbacks=[]
     )
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("setup", setup))
-    app.add_handler(CommandHandler("grades", grades))
-    app.add_handler(CommandHandler("logout", logout))
-    app.add_handler(login_handler)
+    app.add_handler(register_fsm)
+    app.add_handler(login_fsm)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_router))
 
-    print("2FA бот запущен")
-
+    print("🤖 FSM bot running...")
     app.run_polling()
 
 

@@ -1,4 +1,0 @@
-python-telegram-bot
-pyotp
-qrcode[pil]
-Pillow
